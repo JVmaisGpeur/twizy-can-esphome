@@ -1,0 +1,1432 @@
+# =====================================================================
+#  Boîtier connecté pour Renault Twizy (ESP32-C3 + CAN + ESPHome)
+#
+#  Fonctionne sur la voiture de l'auteur, la SEULE essayée : un Twizy 80 de 2018.
+#  L'auteur est propriétaire de la batterie. Batterie en location : demandez
+#  d'abord l'accord du loueur.
+#  Aucune garantie sur un autre modèle ou une autre année.
+#
+#  RESPONSABILITÉ : fabriqué par l'auteur pour son propre véhicule et partagé
+#  tel quel, sans aucune garantie. Vous l'utilisez sous votre seule
+#  responsabilité : l'auteur n'est pas responsable de ce que vous en faites,
+#  ni des pannes, dégâts, accidents ou frais qui pourraient en résulter.
+#
+#  Lisez README.md en entier avant de brancher quoi que ce soit.
+#
+#  Ce fichier n'est pas à recopier : mon-boitier.yaml le télécharge tout seul.
+#  Vos réglages, votre Wi-Fi et vos mots de passe vont dans mon-boitier.yaml.
+#
+#  Sans autre réglage, il ÉCOUTE SEULEMENT : il n'envoie rien à la voiture.
+#
+#  Licence MIT. Sources et mentions : NOTICE.md
+# =====================================================================
+
+substitutions:
+  # Écoute seule par défaut. À changer dans mon-boitier.yaml, jamais ici.
+  mode_du_bus: LISTENONLY
+  j_accepte_les_risques: "false"
+  nom_du_hotspot: Boitier Twizy
+
+esphome:
+  name: twizy-can
+  friendly_name: twizy-can
+  min_version: 2026.12.0
+  project:
+    name: jvmaisgpeur.twizy-can-esphome
+    version: "1.0.0"
+
+esp32:
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# La page du boîtier, téléchargée et intégrée toute seule. Même version que ce fichier.
+external_components:
+  - source:
+      type: git
+      url: https://github.com/JVmaisGpeur/twizy-can-esphome
+      ref: v1.0.0
+    components: [twizy_page]
+
+twizy_page:
+
+logger:
+
+api:
+  reboot_timeout: 0s        # sinon redémarrage tous les quarts d'heure loin de Home Assistant
+
+ota:
+  - platform: esphome
+    encryption:             # mises à jour protégées par la clé de l'api
+
+wifi:
+  output_power: 8.5dB       # nécessaire sur beaucoup de cartes ESP32-C3 SuperMini
+  reboot_timeout: 0s        # idem sans Wi-Fi connu ; le boîtier continue de le chercher
+  ap:
+    ssid: ${nom_du_hotspot}
+
+web_server:
+  port: 80
+  version: 3
+  log: false
+  auth:
+    type: digest
+  js_url: ""                # la page vient du module twizy_page ; elle marche sans internet
+
+preferences:
+  flash_write_interval: 1min   # un réglage changé est gardé au plus une minute après
+
+globals:
+  # --- Commandes de charge (remises à zéro à chaque démarrage) ---
+  - id: envoi_actif   # une demande d'arrêt est en cours
+    type: bool
+    initial_value: 'false'
+  - id: envoi_debut
+    type: uint32_t
+    initial_value: '0'
+  - id: envoi_dernier
+    type: uint32_t
+    initial_value: '0'
+  - id: envoi_trames
+    type: int
+    initial_value: '0'
+  - id: envoi_echecs
+    type: int
+    initial_value: '0'
+  - id: arrets_auto   # arrêts automatiques depuis le branchement
+    type: int
+    initial_value: '0'
+  - id: arret_abandon   # la voiture n'obéit pas : plus rien jusqu'au prochain branchement
+    type: bool
+    initial_value: 'false'
+  - id: arret_reussi   # heure de l'arrêt, pour voir si la charge repart seule
+    type: uint32_t
+    initial_value: '0'
+  - id: charge_sure   # en charge, clé coupée et courant présent au chargeur
+    type: bool
+    initial_value: 'false'
+  - id: charge_vue
+    type: uint32_t
+    initial_value: '0'
+  - id: vitesse_brute
+    type: int
+    initial_value: '0'
+  - id: soc_brut
+    type: float
+    initial_value: '-1'
+  - id: trames_au_niveau   # trames de suite où le niveau d'arrêt est atteint
+    type: int
+    initial_value: '0'
+  - id: soc_vu
+    type: uint32_t
+    initial_value: '0'
+  - id: palier   # palier demandé, 1 à 7 ; 7 = aucune limite
+    type: int
+    initial_value: '7'
+  - id: limite_abandon
+    type: bool
+    initial_value: 'false'
+  - id: limite_echecs
+    type: int
+    initial_value: '0'
+  - id: puissance_remise
+    type: bool
+    initial_value: 'false'
+  - id: hors_wifi_depuis
+    type: uint32_t
+    initial_value: '0'
+  # --- Relevé de la batterie 12 V (une question de lecture) ---
+  - id: lecture_etat   # 0 rien, 1 attend la réponse, 2 réponse complète, 3 refus de la batterie, 4 illisible, 5 envoi raté
+    type: int
+    initial_value: '0'
+  - id: lecture_total
+    type: int
+    initial_value: '0'
+  - id: lecture_suite
+    type: int
+    initial_value: '0'
+  - id: reponse
+    type: std::vector<uint8_t>
+  - id: courant_present   # câble branché et courant présent au chargeur
+    type: bool
+    initial_value: 'false'
+  - id: releve_echecs
+    type: int
+    initial_value: '0'
+  - id: releve_abandon   # pas de réponse trois fois de suite : plus aucun relevé automatique
+    type: bool
+    initial_value: 'false'
+  - id: convertisseur_12v   # 3 coupé, 2 recharge la 12 V, 1 alimente la voiture (0 = jamais vu)
+    type: int
+    initial_value: '0'
+  - id: batterie_vue   # dernier message de la batterie de traction (0 = jamais)
+    type: uint32_t
+    initial_value: '0'
+  - id: variateur_vu   # dernier message du contrôleur moteur (0 = jamais)
+    type: uint32_t
+    initial_value: '0'
+  - id: last_frame
+    type: uint32_t
+    initial_value: '0'
+  - id: prevent_sleep
+    type: bool
+    restore_value: no
+    initial_value: 'true'      # éveillé par défaut ; passer l'interrupteur sur OFF pour autoriser la veille
+  - id: pack_v
+    type: float
+    initial_value: '0'
+  - id: cell_min
+    type: float
+    initial_value: '99'
+  - id: cell_max
+    type: float
+    initial_value: '0'
+
+deep_sleep:
+  id: deep_sleep_can
+  # Réveil par le bus CAN : CRX (GPIO4) passe à l'état bas dès qu'une trame arrive.
+  # Sans run_duration/sleep_duration : la veille n'est déclenchée QUE par l'action ci-dessous.
+  wakeup_pin:
+    number: GPIO4
+    inverted: true          # ligne au repos = haute ; réveil sur niveau bas (trafic)
+    allow_other_uses: true  # GPIO4 sert aussi de RX CAN : partage volontaire
+  wakeup_pin_mode: KEEP_AWAKE
+
+interval:
+  # Commandes de charge : décisions et garde-fous
+  - interval: 1s
+    then:
+      - lambda: |-
+          const uint32_t t = millis();
+          char msg[96] = "";
+
+          // 1. Une demande d'arrêt ne dure jamais plus de 30 s
+          if (id(envoi_actif)) {
+            if (t - id(envoi_debut) >= 30000) {
+              snprintf(msg, sizeof(msg), "La voiture ne s'arrête pas : coupez la prise");
+              id(arret_abandon) = true;
+            } else if (id(envoi_echecs) >= 5) {
+              snprintf(msg, sizeof(msg), "Envoi impossible sur le bus : coupez la prise");
+              id(arret_abandon) = true;
+            } else if (t - id(charge_vue) > 2000) {
+              snprintf(msg, sizeof(msg), "Voiture silencieuse pendant la demande d'arrêt");
+            }
+            if (msg[0] != 0) id(envoi_actif) = false;
+          }
+
+          // 2. Loin de la maison = Wi-Fi connu absent depuis plus de 2 min
+          if (wifi::global_wifi_component->is_connected()) {
+            id(hors_wifi_depuis) = 0;
+          } else if (id(hors_wifi_depuis) == 0) {
+            id(hors_wifi_depuis) = t;
+          }
+          const bool loin = id(hors_wifi_depuis) != 0 && t - id(hors_wifi_depuis) > 120000;
+
+          // 3. Arrêt automatique au niveau choisi (niveau atteint sur 100 trames de suite, puis 3 s)
+          const bool charge = id(charge_sure) && t - id(charge_vue) < 1000 && t - id(soc_vu) < 2000;
+          const int mode = id(mode_arret).active_index().value_or(0);   // 0 éteint, 1 loin de la maison, 2 toujours
+          const bool auto_actif = (${j_accepte_les_risques} && id(commandes).state) && (mode == 2 || (mode == 1 && loin));
+          static int au_niveau = 0;
+          au_niveau = (auto_actif && charge && id(trames_au_niveau) >= 100) ? au_niveau + 1 : 0;
+          if (au_niveau >= 3 && !id(envoi_actif) && !id(arret_abandon)) {
+            au_niveau = 0;
+            if (id(arrets_auto) >= 3) {
+              id(arret_abandon) = true;
+              snprintf(msg, sizeof(msg), "La charge repart à chaque fois : arrêt automatique abandonné");
+            } else {
+              id(arrets_auto) += 1;
+              id(demander_arret).execute();
+            }
+          }
+
+          // 4. Limite de puissance
+          // La plus basse des deux : le plafond choisi à la main, et la demande de Home Assistant
+          const float maxi = id(puissance_max).state;
+          static float maxi_vu = 0;
+          if (!std::isnan(maxi) && (maxi != maxi_vu || id(puissance_demandee).state > maxi)) {
+            maxi_vu = maxi;                                  // plafond changé : la demande repart de là
+            id(puissance_demandee).publish_state(maxi);
+          }
+          const float demandee = id(puissance_demandee).state;
+          const float voulue = demandee < maxi ? demandee : maxi;
+          id(palier) = std::isnan(voulue) ? 7 : std::max(1, std::min(7, (int) lroundf(voulue / 300)));
+          static int palier_vu = 7;
+          static uint32_t limite_debut = 0;
+          if (id(palier) != palier_vu || !charge) {
+            palier_vu = id(palier);
+            limite_debut = 0;
+            if (id(limite_echecs) != 0) id(limite_echecs) = 0;
+          }
+          bool limite = (${j_accepte_les_risques} && id(commandes).state) && id(palier) < 7 && charge && !id(limite_abandon);
+          if (limite && limite_debut == 0) {
+            limite_debut = t;
+            snprintf(msg, sizeof(msg), "Charge limitée à %d W", id(palier) * 300);
+          } else if (limite && (id(limite_echecs) >= 50
+                     || (t - limite_debut > 60000 && id(twizy_puissance).state > id(palier) * 300 + 400))) {
+            id(limite_abandon) = true;
+            limite = false;
+            snprintf(msg, sizeof(msg), "La voiture ne suit pas la limite de %d W : limite abandonnée", id(palier) * 300);
+          }
+          static HighFrequencyLoopRequester rapide;                     // réponse rapide, seulement pendant une limite
+          rapide.set(limite);
+
+          // 5. Plus de mesure valide depuis 15 s : la puissance affichée ne reste pas figée
+          if (id(soc_vu) != 0 && t - id(soc_vu) > 15000 && !id(puissance_remise)) {
+            id(puissance_remise) = true;
+            id(twizy_courant).publish_state(0);
+            id(twizy_puissance).publish_state(0);
+          }
+
+          // 6. Écoute : la voiture dort ou le contact est coupé, les valeurs ne restent pas figées
+          if (t - id(charge_vue) > 5000) {
+            if (id(etat_12v).state != "Au repos") id(etat_12v).publish_state("Au repos");
+            if (id(courant_12v).state != 0) id(courant_12v).publish_state(0);
+          }
+          if (t - id(variateur_vu) > 3000 && id(sens_marche).state != "Contact coupé") {
+            id(sens_marche).publish_state("Contact coupé");
+            id(frein_pied).publish_state(false);
+            id(defaut_moteur).publish_state(false);
+          }
+          if (id(dernier_defaut).state.empty()) id(dernier_defaut).publish_state("Aucun");
+
+          if (msg[0] != 0) id(etat_commande).publish_state(msg);
+
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: 'return millis() > 60000;'                       # 60 s mini éveillé après chaque réveil (laisse le temps au Wi-Fi / OTA)
+              - lambda: 'return !id(prevent_sleep);'                      # interrupteur "Rester éveillé" sur OFF
+              - lambda: 'return (millis() - id(last_frame)) > 30000;'     # bus silencieux depuis 30 s
+          then:
+            - logger.log: "Bus CAN silencieux : passage en veille profonde"
+            - deep_sleep.enter: deep_sleep_can
+
+canbus:
+  - platform: esp32_can
+    id: twizy_can
+    rx_pin:
+      number: GPIO4
+      allow_other_uses: true  # sert aussi de broche de réveil en veille profonde
+    tx_pin: GPIO5
+    can_id: 0x7FF
+    bit_rate: 500kbps
+    mode: ${mode_du_bus}      # LISTENONLY : la puce ne peut rien envoyer
+    rx_queue_len: 32
+    tx_queue_len: 10
+    on_frame:
+      # Toute trame : le bus est actif
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: 'id(last_frame) = millis();'
+
+      # 0x155 BMS (10 ms) : SOC, courant batterie, palier de charge
+      - can_id: 0x155
+        then:
+          - lambda: |-
+              if (x.size() < 6 || x[3] != 0x54) return;   // 0x54 = données valides
+
+              // ENVOI 1 SUR 3 : limite de puissance. Copie de la trame reçue avec un palier plus bas, jamais plus haut.
+              const bool limiter = (${j_accepte_les_risques} && id(commandes).state) && id(palier) < 7 && !id(limite_abandon)
+                  && id(charge_sure) && millis() - id(charge_vue) < 500 && id(vitesse_brute) == 0   // charge en cours
+                  && x[0] > id(palier) && x[0] < 8 && x[1] >= 0x90 && x[1] < 0xB0;                  // trame saine
+              if (limiter) {
+                std::vector<uint8_t> copie = x;
+                copie[0] = id(palier);
+                if (id(twizy_can).send_data(0x155, false, false, copie) == canbus::ERROR_OK) {
+                  id(limite_echecs) = 0;
+                } else {
+                  id(limite_echecs) += 1;
+                }
+              }
+
+              id(soc_brut) = (((x[4] << 8) | x[5]) & 0xFFF8) / 400.0f;
+              id(trames_au_niveau) = id(soc_brut) >= id(niveau_arret).state ? id(trames_au_niveau) + 1 : 0;
+              id(soc_vu) = millis();
+              id(puissance_remise) = false;
+              id(twizy_soc).publish_state((((x[4] << 8) | x[5]) & 0xFFF8) / 400.0f);
+              float amps = ((((x[1] & 0x0F) << 8) | x[2]) - 2000) / 4.0f;  // + = charge, - = décharge
+              id(twizy_courant).publish_state(amps);
+              if (id(pack_v) > 0) id(twizy_puissance).publish_state(amps * id(pack_v));
+              id(twizy_palier_charge).publish_state(x[0] * 300);
+
+      # 0x424 BMS (100 ms) : commande de charge (octet 0) et santé annoncée par la voiture (SOH)
+      # Attendu : 0x11 en temps normal, 0x12 = arrêt de charge demandé.
+      - can_id: 0x424
+        then:
+          - lambda: |-
+              if (x.size() >= 6 && x[5] >= 1 && x[5] <= 100) id(twizy_soh).publish_state(x[5]);
+              if (x.size() >= 4 && x[2] != 0xFF) id(freinage_autorise).publish_state(x[2] * 500);    // énergie récupérée au freinage
+              if (x.size() >= 4 && x[3] != 0xFF) id(traction_autorisee).publish_state(x[3] * 500);
+              if (x.empty()) return;
+
+              id(batterie_vue) = millis();
+
+              // ENVOI 2 SUR 3 : arrêt. Copie de la trame reçue avec 0x12 (arrêt demandé) au lieu de 0x11.
+              if (id(envoi_actif)) {
+                const uint32_t t = millis();
+                const bool permis = (${j_accepte_les_risques} && id(commandes).state) && x.size() == 8 && x[0] == 0x11 && x[5] >= 1 && x[5] <= 100   // trame saine
+                    && id(charge_sure) && t - id(charge_vue) < 500 && id(vitesse_brute) == 0   // charge en cours
+                    && t - id(envoi_debut) < 30000 && id(envoi_trames) < 320                   // 30 s au plus
+                    && t - id(envoi_dernier) >= 50;                                            // jamais en rafale
+                if (permis) {
+                  std::vector<uint8_t> copie = x;
+                  copie[0] = 0x12;
+                  id(envoi_dernier) = t;
+                  if (id(twizy_can).send_data(0x424, false, false, copie) == canbus::ERROR_OK) {
+                    id(envoi_trames) += 1;
+                    id(envoi_echecs) = 0;
+                  } else {
+                    id(envoi_echecs) += 1;
+                  }
+                }
+              }
+
+      # 0x425 BMS (100 ms) : énergie disponible
+      - can_id: 0x425
+        then:
+          - lambda: 'if (x.size() >= 2 && x[1] != 0xFF) id(twizy_energie_dispo).publish_state(x[1] / 10.0f);'
+
+      # 0x554 BMS (1 s) : températures des 7 modules
+      - can_id: 0x554
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              sensor::Sensor* ts[7] = { id(twizy_tmod_1), id(twizy_tmod_2), id(twizy_tmod_3),
+                                        id(twizy_tmod_4), id(twizy_tmod_5), id(twizy_tmod_6), id(twizy_tmod_7) };
+              int tmin = 999, tmax = -999;
+              for (int i = 0; i < 7; i++) {
+                if (x[i] == 0xFF) continue;           // capteur non prêt
+                int t = x[i] - 40;
+                if (t < -40 || t > 100) continue;     // hors plage plausible
+                ts[i]->publish_state(t);              // température du module i+1
+                tmin = std::min(tmin, t);
+                tmax = std::max(tmax, t);
+              }
+              if (tmin == 999) return;                // aucune valeur valide ce cycle
+              id(twizy_temp_min).publish_state(tmin);
+              id(twizy_temp_max).publish_state(tmax);
+
+      # 0x556 / 0x557 / 0x55E BMS : tensions des 14 cellules (12 bits, /200)
+      - can_id: 0x556
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              float v[5] = { ((x[0] << 4) | (x[1] >> 4)) / 200.0f, (((x[1] & 0x0F) << 8) | x[2]) / 200.0f,
+                             ((x[3] << 4) | (x[4] >> 4)) / 200.0f, (((x[4] & 0x0F) << 8) | x[5]) / 200.0f,
+                             ((x[6] << 4) | (x[7] >> 4)) / 200.0f };
+              sensor::Sensor* cs[5] = { id(twizy_cell_01), id(twizy_cell_02), id(twizy_cell_03),
+                                        id(twizy_cell_04), id(twizy_cell_05) };
+              for (int i = 0; i < 5; i++) if (v[i] > 1 && v[i] < 5) {
+                cs[i]->publish_state(v[i]);
+                id(cell_min) = std::min(id(cell_min), v[i]);
+                id(cell_max) = std::max(id(cell_max), v[i]);
+              }
+      - can_id: 0x557
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              float v[5] = { ((x[0] << 4) | (x[1] >> 4)) / 200.0f, (((x[1] & 0x0F) << 8) | x[2]) / 200.0f,
+                             ((x[3] << 4) | (x[4] >> 4)) / 200.0f, (((x[4] & 0x0F) << 8) | x[5]) / 200.0f,
+                             ((x[6] << 4) | (x[7] >> 4)) / 200.0f };
+              sensor::Sensor* cs[5] = { id(twizy_cell_06), id(twizy_cell_07), id(twizy_cell_08),
+                                        id(twizy_cell_09), id(twizy_cell_10) };
+              for (int i = 0; i < 5; i++) if (v[i] > 1 && v[i] < 5) {
+                cs[i]->publish_state(v[i]);
+                id(cell_min) = std::min(id(cell_min), v[i]);
+                id(cell_max) = std::max(id(cell_max), v[i]);
+              }
+      - can_id: 0x55E
+        then:
+          - lambda: |-
+              if (x.size() < 6) return;
+              float v[4] = { ((x[0] << 4) | (x[1] >> 4)) / 200.0f, (((x[1] & 0x0F) << 8) | x[2]) / 200.0f,
+                             ((x[3] << 4) | (x[4] >> 4)) / 200.0f, (((x[4] & 0x0F) << 8) | x[5]) / 200.0f };
+              sensor::Sensor* cs[4] = { id(twizy_cell_11), id(twizy_cell_12), id(twizy_cell_13), id(twizy_cell_14) };
+              for (int i = 0; i < 4; i++) if (v[i] > 1 && v[i] < 5) {
+                cs[i]->publish_state(v[i]);
+                id(cell_min) = std::min(id(cell_min), v[i]);
+                id(cell_max) = std::max(id(cell_max), v[i]);
+              }
+              if (id(cell_max) > 0) {
+                id(twizy_cell_min).publish_state(id(cell_min));
+                id(twizy_cell_max).publish_state(id(cell_max));
+                id(twizy_cell_ecart).publish_state((id(cell_max) - id(cell_min)) * 1000);
+              }
+              id(cell_min) = 99; id(cell_max) = 0;
+
+      # 0x55F BMS (1 s) : tension totale de la batterie
+      - can_id: 0x55F
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              uint16_t raw = (x[5] << 4) | (x[6] >> 4);
+              if (raw == 0xFFF) return;                 // valeur non prête
+              float v = raw / 10.0f;
+              if (v < 30 || v > 70) return;             // hors plage plausible (pack 14S)
+              id(pack_v) = v;
+              id(twizy_tension).publish_state(v);
+
+      # 0x597 chargeur (100 ms) : température chargeur, état de charge
+      - can_id: 0x597
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              id(twizy_temp_chargeur).publish_state(x[7] == 0 ? NAN : x[7] - 40);   // 0 = chargeur en veille
+              const bool en_charge = (x[1] & 0x60) == 0x20;
+              const bool courant = (x[0] & 0x20) != 0;                         // courant présent au chargeur
+              const bool cle = (x[1] & 0x10) != 0;                             // clé de contact mise
+              id(twizy_en_charge).publish_state(en_charge);
+              id(charge_sure) = en_charge && courant && !cle;
+              id(courant_present) = courant;
+
+              // Relevé de la 12 V : après un trajet ou une charge, dès que plus rien ne l'alimente
+              static int apres = 0;                                            // 2 un trajet, 3 une charge
+              static uint32_t depuis = 0;
+              const int convertisseur = x[3] >> 6;                             // 3 coupé, 2 recharge la 12 V, 1 alimente la voiture
+              id(convertisseur_12v) = convertisseur;
+              if (millis() - id(charge_vue) > 5000) apres = 0;                 // la voiture a dormi : on repart de zéro
+              const int vu = (cle || convertisseur == 1) ? (courant ? 0 : 2) : id(charge_sure) ? 3 : -1;
+              if (vu >= 0 && vu != apres) {
+                apres = vu;
+                depuis = millis();
+              }
+              if (vu < 0 && apres != 0 && !courant && convertisseur == 3) {   // tout de suite : la batterie s'endort en 1 à 2 s
+                const bool assez = millis() - depuis > 60000;                  // la 12 V a été alimentée au moins une minute
+                if (assez && id(releve_auto).state && (${j_accepte_les_risques} && id(commandes).state) && !id(releve_abandon)) {
+                  id(relever_12v).execute(apres);
+                }
+                apres = 0;
+              }
+
+              // Écoute de la 12 V : état affiché après 1 s sans changement (il hésite au réveil), et courant fourni
+              static int etat_vu = -1;
+              static int etat_suite = 0;
+              etat_suite = convertisseur == etat_vu ? etat_suite + 1 : 1;
+              etat_vu = convertisseur;
+              if (etat_suite >= 10 && convertisseur != 0) {
+                const char *etat = convertisseur == 3 ? "Au repos" : convertisseur == 2 ? "En recharge" : "Alimentée par la voiture";
+                if (id(etat_12v).state != etat) id(etat_12v).publish_state(etat);
+              }
+              if (x[2] != 0xFF) id(courant_12v).publish_state(x[2] / 5.0f);
+              id(charge_vue) = millis();
+
+              // Fin de la demande : la charge s'est arrêtée (deux trames de suite, une seule peut être abîmée)
+              static int hors_charge = 0;
+              static int en_charge_suite = 0;
+              hors_charge = en_charge ? 0 : hors_charge + 1;
+              en_charge_suite = en_charge ? en_charge_suite + 1 : 0;
+              if (id(envoi_actif) && hors_charge >= 2) {
+                id(envoi_actif) = false;
+                const unsigned dixiemes = (millis() - id(envoi_debut)) / 100;
+                char msg[96];
+                if (!courant) {
+                  snprintf(msg, sizeof(msg), "Courant coupé pendant la demande d'arrêt");
+                } else {
+                  snprintf(msg, sizeof(msg), "Charge arrêtée à %d %% en %u,%u s", (int) id(soc_brut), dixiemes / 10, dixiemes % 10);
+                  id(arret_reussi) = millis();
+                }
+                id(etat_commande).publish_state(msg);
+              }
+              // La charge repart-elle seule après l'arrêt ? (signalé ; l'arrêt automatique peut redemander)
+              static int sans_courant = 0;
+              sans_courant = courant ? 0 : sans_courant + 1;
+              if (sans_courant >= 2) {                                 // débranchée : on repart de zéro
+                id(arret_reussi) = 0;
+                id(arrets_auto) = 0;
+                id(arret_abandon) = false;
+                id(limite_abandon) = false;
+                if (id(puissance_demandee).state < id(puissance_max).state) id(puissance_demandee).publish_state(id(puissance_max).state);
+              }
+              if (id(arret_reussi) != 0 && en_charge_suite >= 3) {
+                const unsigned secondes = (millis() - id(arret_reussi)) / 1000;
+                id(arret_reussi) = 0;
+                char msg[80];
+                snprintf(msg, sizeof(msg), "Charge repartie %u s après l'arrêt", secondes);
+                id(etat_commande).publish_state(msg);
+              }
+
+      # 0x599 tableau de bord (100 ms) : compteur, autonomie, vitesse
+      - can_id: 0x599
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              uint32_t odo = ((uint32_t)x[0] << 24) | ((uint32_t)x[1] << 16) | (x[2] << 8) | x[3];
+              if (odo > 0 && odo < 500000) id(twizy_odometre).publish_state(odo);   // km plausibles
+              if (x[5] != 0xFF) id(twizy_autonomie).publish_state(x[5]);
+              uint16_t s = (x[6] << 8) | x[7];
+              if (s != 0xFFFF) {
+                id(vitesse_brute) = s;
+                id(twizy_vitesse).publish_state(s / 100.0f);
+              }
+
+      # 0x59B contrôleur moteur (100 ms, contact mis) : sens, frein, défaut
+      - can_id: 0x59B
+        then:
+          - lambda: |-
+              if (x.size() < 5) return;
+              id(variateur_vu) = millis();
+              const char *sens = x[0] == 0x80 ? "Avant (D)" : x[0] == 0x20 ? "Neutre (N)" : x[0] == 0x08 ? "Arrière (R)" : nullptr;
+              if (sens != nullptr && id(sens_marche).state != sens) id(sens_marche).publish_state(sens);
+              id(frein_pied).publish_state((x[1] & 0x01) != 0);
+              // Le contrôleur moteur signale un défaut (5 trames de suite, une seule peut être abîmée)
+              static int en_defaut = 0;
+              en_defaut = (x[4] & 0x08) != 0 ? en_defaut + 1 : 0;
+              if (en_defaut == 0) id(defaut_moteur).publish_state(false);
+              if (en_defaut >= 5) id(defaut_moteur).publish_state(true);
+
+      # 0x59E contrôleur moteur (100 ms, contact mis) : sa température
+      - can_id: 0x59E
+        then:
+          - lambda: 'if (x.size() >= 6 && x[5] > 0 && x[5] < 0xF0) id(temp_controleur).publish_state(x[5] - 40);'
+
+      # 0x627 chargeur, 0x628 batterie, 0x629 moteur (100 ms) : codes d'alerte envoyés au tableau de bord
+      # Batterie : 00 00 00 = rien, EE EE xx = SERV, EE FF xx = SERV + STOP ; xx = voyants 12 V, batterie, température
+      - can_id: 0x620
+        can_id_mask: 0x7F0
+        then:
+          - lambda: |-
+              if (can_id < 0x627 || can_id > 0x629 || x.size() < 3) return;
+              static int recus[3] = {-1, -1, -1};
+              static int suite[3] = {0, 0, 0};
+              static int retenus[3] = {-1, -1, -1};
+              const int n = can_id - 0x627;
+              const int code = (x[0] << 16) | (x[1] << 8) | x[2];
+              suite[n] = code == recus[n] ? suite[n] + 1 : 1;
+              recus[n] = code;
+              if (suite[n] < 5 || code == retenus[n]) return;          // cinq trames identiques, puis seulement si ça change
+              retenus[n] = code;
+
+              if (n == 1 && (x[0] == 0x00 || x[0] == 0xEE)) {          // autre début : message inconnu, visible dans les codes
+                id(alerte_serv).publish_state(x[0] == 0xEE);
+                id(alerte_stop).publish_state(x[0] == 0xEE && x[1] == 0xFF);
+                id(alerte_12v).publish_state((x[2] & 0x20) != 0);
+                id(alerte_batterie).publish_state((x[2] & 0x40) != 0);
+                id(alerte_temperature).publish_state((x[2] & 0x80) != 0);
+              }
+
+              const char *noms[3] = {"chargeur", "batterie", "moteur"};
+              std::string texte;
+              for (int i = 0; i < 3; i++) {
+                char un[24];
+                if (retenus[i] < 0) continue;
+                snprintf(un, sizeof(un), "%s%s %06X", texte.empty() ? "" : ", ", noms[i], (unsigned) retenus[i]);
+                texte += un;
+              }
+              id(codes_alerte).publish_state(texte);
+
+      # 0x081 contrôleur moteur (seulement quand un défaut apparaît ou s'efface) : numéro du défaut
+      - can_id: 0x081
+        then:
+          - lambda: |-
+              if (x.size() < 5 || (x[0] == 0 && x[1] == 0)) return;    // 0 = défaut effacé : le dernier reste affiché
+              const int code = (x[4] << 8) | x[3];
+              if (code == 0x488E) return;                              // bouton D ou R touché avant la position GO : normal
+              struct Defaut { uint16_t de; uint16_t a; const char *texte; };
+              static const Defaut DEFAUTS[] = {
+                {0x4481, 0x4481, "Frein à main serré au moment de choisir le sens"},
+                {0x4541, 0x4541, "Ventilateur du contrôleur : pas de retour de vitesse"},
+                {0x4545, 0x4545, "Défaut d'isolement entre la commande et la puissance"},
+                {0x4546, 0x4546, "Pas de signal de vitesse du moteur"},
+                {0x4581, 0x4581, "Pédale d'accélérateur : défaut léger"},
+                {0x4582, 0x4582, "Accélérateur bloqué (s'efface s'il refonctionne)"},
+                {0x4583, 0x4583, "Accélérateur bloqué, réparation nécessaire"},
+                {0x4584, 0x4584, "Commande du contacteur : courant trop fort"},
+                {0x4585, 0x4585, "Commande du contacteur : ne fonctionne pas"},
+                {0x4586, 0x4586, "Commande du contacteur : trop chaude"},
+                {0x4587, 0x4587, "Commande du contacteur : courant trop faible"},
+                {0x4588, 0x4588, "Commande du contacteur : court-circuit"},
+                {0x45C1, 0x45C1, "Batterie de traction faible"},
+                {0x45C2, 0x45C2, "Batterie de traction vide"},
+                {0x45C3, 0x45C3, "Tension de la batterie trop basse"},
+                {0x45C4, 0x45C4, "Tension de la batterie trop haute"},
+                {0x45C5, 0x45C5, "Tension interne du contrôleur trop haute"},
+                {0x45C6, 0x45C6, "Tension sous le minimum du contrôleur (parfois normal à la coupure du contact)"},
+                {0x45C7, 0x45C7, "Tension de la batterie au-dessus du maximum du contrôleur"},
+                {0x45C8, 0x45C8, "Tension interne au-dessus du maximum du contrôleur"},
+                {0x45C9, 0x45C9, "Puissance réduite : tension basse"},
+                {0x45CA, 0x45CA, "Puissance réduite : tension haute"},
+                {0x4601, 0x4601, "Puissance réduite : contrôleur trop froid"},
+                {0x4602, 0x4602, "Puissance réduite : contrôleur trop chaud"},
+                {0x4603, 0x4603, "Puissance réduite : moteur trop chaud"},
+                {0x4604, 0x4604, "Moteur trop froid, ou sonde de température débranchée"},
+                {0x4681, 0x4681, "Contrôleur en attente, pas encore prêt"},
+                {0x4682, 0x4682, "Messages attendus absents au démarrage"},
+                {0x4683, 0x4683, "Messages attendus non reçus"},
+                {0x46C1, 0x46C1, "Capteur de position du moteur mal aligné"},
+                {0x4701, 0x4701, "Puissance réduite : messages de la voiture manquants"},
+                {0x4781, 0x4781, "Alerte envoyée par un autre appareil"},
+                {0x47C1, 0x47C1, "Entretien à faire"},
+                {0x4881, 0x4881, "Siège : conducteur non détecté"},
+                {0x4882, 0x4882, "Marche avant et marche arrière demandées ensemble"},
+                {0x4883, 0x4883, "Commande de marche active sans sens choisi"},
+                {0x4884, 0x4884, "Commande de marche déjà active à la mise du contact"},
+                {0x4885, 0x4885, "Accélérateur non relâché après un changement de sens"},
+                {0x4886, 0x4886, "Commande d'avance lente en conflit"},
+                {0x4887, 0x4887, "Véhicule surchargé"},
+                {0x4888, 0x4888, "Plateforme levée et inclinée"},
+                {0x4889, 0x4889, "Protection nid-de-poule active"},
+                {0x488A, 0x488A, "Traction bloquée par un interrupteur"},
+                {0x488B, 0x488B, "Changement de mode interdit"},
+                {0x488C, 0x488C, "Capteur d'inclinaison en défaut"},
+                {0x488D, 0x488D, "Sécurité ventrale active"},
+                {0x488E, 0x488E, "Sens choisi avant la position GO"},
+                {0x4941, 0x4941, "Niveau d'huile bas"},
+                {0x4942, 0x4942, "Direction assistée en défaut"},
+                {0x4981, 0x4981, "Accélérateur enfoncé à la mise du contact"},
+                {0x49C1, 0x49C1, "Courant limité en pente"},
+                {0x49C2, 0x49C2, "Début de réduction de puissance (température ou tension)"},
+                {0x4A01, 0x4A01, "Puissance trop réduite (température ou tension)"},
+                {0x4A81, 0x4A81, "Messages attendus non reçus"},
+                {0x4B01, 0x4B01, "Liaison avec la voiture coupée"},
+                {0x4B02, 0x4B02, "Données de la voiture manquantes"},
+                {0x4B81, 0x4B81, "Alerte envoyée par un autre appareil"},
+                {0x4C41, 0x4C41, "Trop d'appareils déclarés"},
+                {0x4D41, 0x4D41, "Contacteur d'isolement du moteur ouvert"},
+                {0x4D42, 0x4D42, "Moteur débranché ou circuit ouvert"},
+                {0x4DC3, 0x4DC3, "Alimentation du contrôleur trop basse"},
+                {0x4E81, 0x4E81, "Messages attendus non reçus"},
+                {0x4F01, 0x4F01, "Un appareil relié a changé d'état"},
+                {0x4F02, 0x4F02, "Envoi d'une alerte impossible"},
+                {0x4F41, 0x4F46, "Erreur interne du logiciel du contrôleur"},
+                {0x4F47, 0x4F47, "Liaison interne du contrôleur perdue"},
+                {0x4F48, 0x4F4F, "Erreur interne du logiciel du contrôleur"},
+                {0x4F50, 0x4F50, "Nouvel étage de puissance détecté, couper et remettre le contact"},
+                {0x4F51, 0x4F52, "Liaison interne du contrôleur perdue"},
+                {0x4F53, 0x4F53, "Erreur interne du logiciel du contrôleur"},
+                {0x4F54, 0x4F54, "Capteur de courant hors plage"},
+                {0x4F55, 0x4F55, "Erreur interne du logiciel du contrôleur"},
+                {0x4F56, 0x4F56, "Moteur tournant dans le mauvais sens"},
+                {0x4F57, 0x4F57, "Moteur bloqué"},
+                {0x4F81, 0x4F81, "Alerte envoyée par un autre appareil"},
+                {0x5041, 0x5041, "Réglages enregistrés abîmés"},
+                {0x5042, 0x5044, "Réglage du contrôleur hors plage"},
+                {0x5045, 0x5045, "Configuration automatique impossible"},
+                {0x5081, 0x5081, "Contacts de direction incohérents"},
+                {0x5101, 0x5101, "Contacteur principal : ne se ferme pas"},
+                {0x5102, 0x5102, "Contacteur principal : resté collé"},
+                {0x5141, 0x5141, "Inversion entre les moteurs impossible"},
+                {0x5142, 0x5142, "Défaut signalé par la voiture"},
+                {0x5143, 0x5143, "Signal de verrouillage de la voiture en défaut"},
+                {0x5181, 0x5181, "Entrée numérique : fil coupé"},
+                {0x5182, 0x5182, "Entrée analogique : fil coupé ou hors plage"},
+                {0x5183, 0x5183, "Commande du contacteur : courant trop fort"},
+                {0x5184, 0x5184, "Commande du contacteur : sécurité interne en panne"},
+                {0x5185, 0x5185, "Commande du contacteur : ne fonctionne pas"},
+                {0x5186, 0x5186, "Commande du contacteur : trop chaude"},
+                {0x5187, 0x5187, "Commande du contacteur : courant trop faible"},
+                {0x5188, 0x5188, "Commande du contacteur : court-circuit"},
+                {0x51C1, 0x51C1, "Alimentation interrompue"},
+                {0x51C2, 0x51C2, "Précharge impossible au démarrage"},
+                {0x5201, 0x5201, "Contrôleur en surchauffe, arrêté"},
+                {0x52C1, 0x52C1, "Capteur de position du moteur : fil coupé"},
+                {0x52C2, 0x52C2, "Courant du moteur trop fort"},
+                {0x52C3, 0x52C3, "Perte de contrôle du moteur"},
+                {0x52C4, 0x52C4, "Moteur en survitesse"},
+                {0x52C5, 0x52C5, "Capteur de position du moteur mal aligné"},
+                {0x5301, 0x5301, "Défaut de la liaison avec la voiture"},
+                {0x5302, 0x5302, "Un appareil relié n'a pas démarré"},
+                {0x5303, 0x5308, "Défaut de la liaison avec la voiture"},
+                {0x5309, 0x5309, "Un appareil relié ne répond plus"},
+                {0x530A, 0x530A, "Message reçu trop court"},
+                {0x530B, 0x530B, "Un appareil relié ne répond plus"},
+                {0x530C, 0x530C, "Un appareil relié a changé d'état"},
+                {0x530D, 0x5318, "Erreur interne de liaison du contrôleur"},
+                {0x5319, 0x5319, "Commande du moteur dans un mauvais état"},
+                {0x531A, 0x531A, "Un appareil de la voiture ne répond pas"},
+                {0x5341, 0x5341, "Versions internes du contrôleur incompatibles"},
+                {0x5342, 0x5342, "Panne interne du contrôleur"},
+                {0x5343, 0x5343, "Trop de défauts à la fois"},
+                {0x5344, 0x5344, "Liaison interne du contrôleur perdue"},
+                {0x5381, 0x5381, "Alerte envoyée par un autre appareil"},
+                {0x5441, 0x5441, "Matériel et logiciel du contrôleur incompatibles"},
+                {0x5442, 0x5442, "Étalonnage du contrôleur hors plage"},
+                {0x54C1, 0x54C1, "Surtension à l'entrée du contrôleur"},
+                {0x54C2, 0x54C2, "Courant du moteur trop fort dans l'étage de puissance"},
+                {0x54C3, 0x54C8, "Étage de puissance en court-circuit"},
+                {0x54C9, 0x54C9, "Contrôle de l'étage de puissance inachevé"},
+                {0x54CA, 0x54CA, "Étage de puissance de la pompe en court-circuit"},
+                {0x5741, 0x5741, "Étage de puissance non reconnu"},
+                {0x5781, 0x5781, "Alerte envoyée par un autre appareil"},
+              };
+              const char *texte = "Défaut inconnu";
+              for (const auto &d : DEFAUTS) {
+                if (code >= d.de && code <= d.a) { texte = d.texte; break; }
+              }
+              const char *gravites[5] = {"avertissement", "démarrage bloqué", "grave", "très grave", "retour atelier"};
+              const char *gravite = (code >= 0x4400 && code < 0x5800) ? gravites[(code - 0x4400) / 0x400] : "gravité inconnue";
+              char msg[160];
+              snprintf(msg, sizeof(msg), "%s (%s, code %04X)", texte, gravite, (unsigned) code);
+              if (id(dernier_defaut).state != msg) id(dernier_defaut).publish_state(msg);
+
+      # 0x7BB batterie : réponse à la question du relevé de la 12 V (rien d'autre n'est écouté)
+      - can_id: 0x7BB
+        then:
+          - lambda: |-
+              if (!${j_accepte_les_risques} || id(lecture_etat) != 1 || x.size() < 2) return;
+              const int genre = x[0] >> 4;
+
+              if (genre == 0) {                                  // réponse courte
+                const int n = x[0] & 0x0F;
+                if (n < 2 || n > 7 || (int) x.size() <= n) { id(lecture_etat) = 4; return; }
+                if (x[1] == 0x7F) {                              // la batterie refuse la question
+                  const int code = n >= 3 ? x[3] : 0;
+                  if (code == 0x78) return;                      // « patientez »
+                  id(lecture_etat) = 3;
+                  return;
+                }
+                if (x[1] != 0x61 || x[2] != 0x01) { id(lecture_etat) = 4; return; }
+                for (int i = 1; i <= n; i++) id(reponse).push_back(x[i]);
+                id(lecture_etat) = 2;
+                return;
+              }
+
+              if (genre == 1) {                                  // début d'une réponse longue
+                const int total = ((x[0] & 0x0F) << 8) | x[1];
+                if (x.size() < 8 || total < 8 || total > 250 || x[2] != 0x61 || x[3] != 0x01
+                    || !id(reponse).empty()) { id(lecture_etat) = 4; return; }
+                id(lecture_total) = total;
+                id(lecture_suite) = 1;
+                for (int i = 2; i < 8; i++) id(reponse).push_back(x[i]);
+                // « Continuez, une trame toutes les 20 ms »
+                const std::vector<uint8_t> continuer = {0x30, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00};
+                if (id(twizy_can).send_data(0x79B, false, false, continuer) != canbus::ERROR_OK) id(lecture_etat) = 5;
+                return;
+              }
+
+              if (genre == 2) {                                  // suite de la réponse
+                if (id(reponse).empty() || (x[0] & 0x0F) != id(lecture_suite)) { id(lecture_etat) = 4; return; }
+                id(lecture_suite) = (id(lecture_suite) + 1) & 0x0F;
+                for (int i = 1; i < (int) x.size() && (int) id(reponse).size() < id(lecture_total); i++) id(reponse).push_back(x[i]);
+                if ((int) id(reponse).size() >= id(lecture_total)) id(lecture_etat) = 2;
+              }
+
+      # 0x196 variateur (10 ms, en roulant) : température moteur
+      - can_id: 0x196
+        then:
+          - lambda: 'if (x.size() >= 6) id(twizy_temp_moteur).publish_state(x[5] - 40);'
+
+sensor:
+  # --- Diagnostic (masqué des tableaux de bord) ---
+  - platform: wifi_signal
+    name: "Signal Wi-Fi"
+    entity_category: diagnostic
+    update_interval: 60s
+  - platform: uptime
+    name: "Temps de fonctionnement"
+    entity_category: diagnostic
+    update_interval: 60s
+
+  # --- Batterie ---
+  - platform: template
+    id: twizy_soc
+    name: "Batterie"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle: 30s]
+  - platform: template
+    id: twizy_soh
+    name: "Santé batterie (SOH)"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [throttle: 300s]
+  - platform: template
+    id: twizy_tension
+    name: "Tension batterie"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle: 30s]
+  - platform: template
+    id: twizy_courant
+    name: "Courant batterie"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 10s]
+  - platform: template
+    id: twizy_puissance
+    name: "Puissance batterie"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [throttle_average: 10s]
+  - platform: template
+    id: twizy_palier_charge
+    name: "Puissance de charge autorisée"
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    filters: [throttle: 30s]
+  - platform: template
+    id: twizy_energie_dispo
+    name: "Énergie disponible"
+    unit_of_measurement: "kWh"
+    device_class: energy_storage
+    accuracy_decimals: 1
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_min
+    name: "Tension module min"
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_max
+    name: "Tension module max"
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_ecart
+    name: "Écart entre modules"
+    unit_of_measurement: "mV"
+    accuracy_decimals: 0
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_temp_min
+    name: "Température batterie min"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_temp_max
+    name: "Température batterie max"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    filters: [throttle: 60s]
+
+  # --- 14 tensions cellules individuelles ---
+  # module 1 -> cellules 01 & 02, module 2 -> 03 & 04, ... module 7 -> 13 & 14
+  - platform: template
+    id: twizy_cell_01
+    name: "Tension cellule 01"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_02
+    name: "Tension cellule 02"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_03
+    name: "Tension cellule 03"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_04
+    name: "Tension cellule 04"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_05
+    name: "Tension cellule 05"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_06
+    name: "Tension cellule 06"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_07
+    name: "Tension cellule 07"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_08
+    name: "Tension cellule 08"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_09
+    name: "Tension cellule 09"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_10
+    name: "Tension cellule 10"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_11
+    name: "Tension cellule 11"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_12
+    name: "Tension cellule 12"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_13
+    name: "Tension cellule 13"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_cell_14
+    name: "Tension cellule 14"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    filters: [throttle: 60s]
+
+  # --- 7 températures de module individuelles ---
+  - platform: template
+    id: twizy_tmod_1
+    name: "Température module 1"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_2
+    name: "Température module 2"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_3
+    name: "Température module 3"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_4
+    name: "Température module 4"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_5
+    name: "Température module 5"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_6
+    name: "Température module 6"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_tmod_7
+    name: "Température module 7"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    filters: [throttle: 60s]
+
+  # --- Chargeur / moteur ---
+  - platform: template
+    id: twizy_temp_chargeur
+    name: "Température chargeur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_temp_moteur
+    name: "Température moteur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    filters: [throttle: 60s]
+
+  # --- Conduite ---
+  - platform: template
+    id: twizy_odometre
+    name: "Compteur kilométrique"
+    unit_of_measurement: "km"
+    device_class: distance
+    state_class: total_increasing
+    accuracy_decimals: 0
+    filters: [throttle: 60s]
+  - platform: template
+    id: twizy_autonomie
+    name: "Autonomie"
+    unit_of_measurement: "km"
+    device_class: distance
+    accuracy_decimals: 0
+    filters: [throttle: 30s]
+  - platform: template
+    id: twizy_vitesse
+    name: "Vitesse"
+    unit_of_measurement: "km/h"
+    device_class: speed
+    accuracy_decimals: 0
+    filters: [throttle: 5s]
+  # Relevées dès la fin d'un trajet ou d'une charge, quand plus rien n'alimente la 12 V
+  - platform: template
+    id: tension_12v_trajet
+    name: "Tension de charge batterie 12 V après trajet"
+    icon: mdi:car-battery
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    force_update: true        # un relevé identique au précédent est quand même enregistré
+  - platform: template
+    id: tension_12v_charge
+    name: "Tension de charge batterie 12 V après charge"
+    icon: mdi:car-battery
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    force_update: true        # un relevé identique au précédent est quand même enregistré
+  # --- Écoute seule : courant fourni à la 12 V, limites de la batterie, contrôleur moteur ---
+  - platform: template
+    id: courant_12v
+    name: "Courant fourni à la 12 V"
+    icon: mdi:current-dc
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 10s]
+  - platform: template
+    id: traction_autorisee
+    name: "Puissance de traction autorisée"
+    icon: mdi:car-speed-limiter
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    filters: [throttle: 60s]
+  - platform: template
+    id: freinage_autorise
+    name: "Puissance de freinage autorisée"
+    icon: mdi:battery-arrow-up
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    filters: [throttle: 60s]
+  - platform: template
+    id: temp_controleur
+    name: "Température contrôleur moteur"
+    icon: mdi:thermometer
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [throttle: 60s]
+
+binary_sensor:
+  - platform: template
+    name: "Bus CAN actif"
+    lambda: 'return (millis() - id(last_frame)) < 5000;'
+  - platform: template
+    id: twizy_en_charge
+    name: "En charge"
+    device_class: battery_charging
+  # --- Écoute seule : alertes envoyées par la batterie au tableau de bord, défaut du moteur, frein ---
+  - platform: template
+    id: alerte_serv
+    name: "Alerte SERV"
+    icon: mdi:wrench-clock
+    device_class: problem
+  - platform: template
+    id: alerte_12v
+    name: "Alerte batterie 12 V"
+    icon: mdi:car-battery
+    device_class: problem
+  - platform: template
+    id: alerte_batterie
+    name: "Alerte batterie de traction"
+    icon: mdi:battery-alert
+    device_class: problem
+  - platform: template
+    id: alerte_temperature
+    name: "Alerte température"
+    icon: mdi:thermometer-alert
+    device_class: problem
+  - platform: template
+    id: alerte_stop
+    name: "Alerte STOP"
+    icon: mdi:car-brake-alert
+    device_class: problem
+  - platform: template
+    id: defaut_moteur
+    name: "Défaut moteur en cours"
+    icon: mdi:engine-off
+    device_class: problem
+  - platform: template
+    id: frein_pied
+    name: "Frein"
+    icon: mdi:car-brake-hold
+
+text_sensor:
+  - platform: template
+    id: etat_commande
+    name: "État de la commande de charge"
+    icon: mdi:clipboard-check-outline
+
+  # Dit si le dernier relevé a réussi, sinon pourquoi
+  - platform: template
+    id: etat_releve
+    name: "État du relevé de charge batterie 12 V"
+    icon: mdi:car-battery
+    entity_category: diagnostic
+
+  # --- Écoute seule ---
+  - platform: template
+    id: etat_12v
+    name: "Batterie 12 V"
+    icon: mdi:car-battery
+  - platform: template
+    id: dernier_releve
+    name: "Dernier relevé de charge batterie 12 V"
+    icon: mdi:car-battery
+  - platform: template
+    id: dernier_defaut
+    name: "Dernier défaut moteur"
+    icon: mdi:engine
+  - platform: template
+    id: sens_marche
+    name: "Sens de marche"
+    icon: mdi:car-shift-pattern
+  - platform: template
+    id: codes_alerte
+    name: "Codes d'alerte"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+
+number:
+  - platform: template
+    id: niveau_arret
+    name: "Niveau d'arrêt de charge"
+    icon: mdi:battery-lock
+    unit_of_measurement: "%"
+    min_value: 50
+    max_value: 100
+    step: 1
+    initial_value: 80
+    optimistic: true
+    restore_value: true
+  # Puissance qui entre dans la batterie ; la prise soutire un peu plus (pertes du chargeur).
+  # 2 100 W = aucune limite.
+  - platform: template
+    id: puissance_max
+    name: "Puissance de charge maximale"
+    icon: mdi:speedometer
+    unit_of_measurement: "W"
+    min_value: 300
+    max_value: 2100
+    step: 300
+    initial_value: 2100
+    optimistic: true
+    restore_value: true
+  # Demande de Home Assistant pour la charge en cours : jamais gardée en mémoire (elle peut changer
+  # souvent), jamais au-dessus du plafond, oubliée dès que le courant est coupé.
+  - platform: template
+    id: puissance_demandee
+    name: "Puissance demandée"
+    icon: mdi:home-lightning-bolt-outline
+    unit_of_measurement: "W"
+    min_value: 300
+    max_value: 2100
+    step: 300
+    initial_value: 2100
+    optimistic: true
+    restore_value: false
+
+select:
+  - platform: template
+    id: mode_arret
+    name: "Arrêt automatique"
+    icon: mdi:battery-check-outline
+    options:                  # garder cet ordre
+      - "Éteint"
+      - "Loin de la maison"
+      - "Toujours"
+    initial_option: "Éteint"
+    optimistic: true
+    restore_value: true
+
+script:
+  - id: demander_arret
+    then:
+      - lambda: |-
+          id(envoi_trames) = 0;
+          id(envoi_echecs) = 0;
+          id(arret_reussi) = 0;
+          id(envoi_debut) = millis();
+          id(envoi_actif) = true;
+          id(etat_commande).publish_state("Arrêt demandé à la voiture");
+
+  # ENVOI 3 SUR 3 : relevé automatique de la 12 V, si l'interrupteur est allumé. UNE question de lecture, toujours la même
+  # (2101 : les mesures de la batterie de traction), dès que plus rien n'alimente la 12 V après un trajet ou une charge :
+  # la batterie de traction s'endort 1 à 2 s plus tard. La 12 V vient d'être rechargée : c'est sa tension de recharge.
+  - id: relever_12v
+    mode: single
+    parameters:
+      apres: int              # 2 un trajet, 3 une charge
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!(${j_accepte_les_risques} && id(commandes).state) || id(lecture_etat) != 0) return false;
+              if (id(convertisseur_12v) != 3 || id(courant_present) || id(vitesse_brute) != 0) return false;   // contact, câble ou voiture qui roule
+              if (id(charge_vue) != 0 && millis() - id(charge_vue) < 500 && millis() - id(batterie_vue) < 500) return true;
+              id(etat_releve).publish_state("Pas de relevé : la batterie dormait déjà");
+              return false;
+          then:
+            - lambda: |-
+                id(reponse).clear();
+                id(lecture_total) = 0;
+                id(lecture_etat) = 1;
+                const std::vector<uint8_t> question = {0x02, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+                if (id(twizy_can).send_data(0x79B, false, false, question) != canbus::ERROR_OK) id(lecture_etat) = 5;
+            - wait_until:
+                condition:
+                  lambda: 'return id(lecture_etat) != 1;'
+                timeout: 1500ms
+            - lambda: |-
+                const int etat = id(lecture_etat);
+                id(lecture_etat) = 0;
+                if (id(convertisseur_12v) != 3) {                            // contact remis entre-temps : valeur faussée
+                  id(etat_releve).publish_state("Contact remis pendant le relevé : valeur non gardée");
+                  return;
+                }
+                // Place de la 12 V dans la réponse : octets 28 et 29, en centièmes de volt (vérifié sur un Twizy 80 de 2018)
+                const int taille = id(reponse).size();
+                const int v = (etat == 2 && taille >= 30) ? ((id(reponse)[28] << 8) | id(reponse)[29]) : 0;
+                if (v >= 600 && v <= 1600) {
+                  id(releve_echecs) = 0;
+                  if (apres == 2) id(tension_12v_trajet).publish_state(v / 100.0f);
+                  if (apres == 3) id(tension_12v_charge).publish_state(v / 100.0f);
+                  char dernier[64];
+                  snprintf(dernier, sizeof(dernier), "%d,%02d V, après %s", v / 100, v % 100, apres == 2 ? "un trajet" : "une charge");
+                  id(dernier_releve).publish_state(dernier);
+                  id(etat_releve).publish_state("Réussi");
+                  return;
+                }
+                id(releve_echecs) += 1;
+                if (id(releve_echecs) >= 3) {
+                  id(releve_abandon) = true;
+                  id(etat_releve).publish_state("Relevés arrêtés : pas de réponse valable trois fois de suite");
+                  return;
+                }
+                if (etat == 1) id(etat_releve).publish_state("Échec : pas de réponse complète");
+                if (etat == 2) id(etat_releve).publish_state("Échec : pas de tension 12 V dans la réponse");
+                if (etat == 3) id(etat_releve).publish_state("Échec : la batterie refuse la question");
+                if (etat == 4) id(etat_releve).publish_state("Échec : réponse illisible");
+                if (etat == 5) id(etat_releve).publish_state("Échec : envoi impossible sur le bus");
+
+button:
+  - platform: template
+    name: "Arrêter la charge"
+    icon: mdi:ev-plug-type2
+    on_press:
+      - lambda: |-
+          if (id(envoi_actif)) return;
+          if (!(${j_accepte_les_risques} && id(commandes).state)) {
+            id(etat_commande).publish_state("Refusé : commandes à la voiture éteintes");
+            return;
+          }
+          if (!id(charge_sure) || millis() - id(charge_vue) > 500 || id(vitesse_brute) != 0) {
+            id(etat_commande).publish_state("Refusé : pas de charge en cours");
+            return;
+          }
+          id(demander_arret).execute();
+
+switch:
+  # Éteint, le boîtier n'envoie RIEN à la voiture, quels que soient les autres réglages.
+  - platform: template
+    id: commandes
+    name: "Commandes à la voiture"
+    icon: mdi:shield-key-outline
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - if:                   # envoi non activé dans le fichier : l'interrupteur se rouvre et dit pourquoi
+          condition:
+            lambda: 'return !${j_accepte_les_risques};'
+          then:
+            - lambda: 'id(etat_commande).publish_state("Écoute seule : envoi non activé dans le fichier");'
+            - delay: 500ms
+            - switch.turn_off: commandes
+    on_turn_off:
+      - lambda: |-
+          if (!id(envoi_actif)) return;
+          id(envoi_actif) = false;
+          id(etat_commande).publish_state("Demande d'arrêt annulée");
+  # Éteint au départ : ce relevé pose une question à la batterie, donc il envoie un message.
+  # L'éteindre puis le rallumer relance les relevés après trois échecs.
+  - platform: template
+    id: releve_auto
+    name: "Relevé de charge batterie 12 V automatique"
+    icon: mdi:car-battery
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: |-
+          id(releve_echecs) = 0;
+          id(releve_abandon) = false;
+  # Empêche la veille tant qu'elle est sur ON. À laisser ON pour flasher.
+  # RESTORE_DEFAULT_ON : ON par défaut (premier démarrage / après flash),
+  # mais mémorise le dernier choix entre les reboots — un OFF manuel tient.
+  - platform: template
+    name: "Rester éveillé (maj)"
+    icon: mdi:sleep-off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: 'id(prevent_sleep) = true;'
+      - deep_sleep.prevent: deep_sleep_can
+    on_turn_off:
+      - lambda: 'id(prevent_sleep) = false;'

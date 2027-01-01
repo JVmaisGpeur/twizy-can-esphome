@@ -1,0 +1,44 @@
+# =====================================================================
+#  Boîtier Twizy : LE SEUL FICHIER À RECOPIER dans ESPHome.
+#  The only file to copy into ESPHome.
+#
+#  Lisez README.md en entier avant de brancher quoi que ce soit.
+#  Read README.en.md entirely before plugging anything in.
+#
+#  Le programme et la page sont téléchargés à la fabrication.
+#  Mots de passe : dans « Secrets » (voir secrets-exemple.yaml).
+# =====================================================================
+
+substitutions:
+  # Écoute seule : le boîtier n'envoie rien à la voiture.
+  # Envoi d'ordres, à vos risques : chapitre 5 du guide.
+  # Listen only. Sending commands, at your own risk: chapter 5.
+  mode_du_bus: LISTENONLY
+  j_accepte_les_risques: "false"
+  # Nom du Wi-Fi créé par le boîtier loin de la maison / hotspot name
+  nom_du_hotspot: Boitier Twizy
+
+packages:
+  twizy:
+    url: https://github.com/JVmaisGpeur/twizy-can-esphome
+    ref: v1.0.0        # version installée, à changer pour mettre à jour / installed version
+    files: [twizy-can.yaml]
+
+esphome:
+  name: twizy-can
+  friendly_name: twizy-can
+
+api:
+  encryption:
+    key: !secret twizy_cle_api
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    password: !secret twizy_mot_de_passe_hotspot
+
+web_server:
+  auth:
+    username: twizy
+    password: !secret twizy_mot_de_passe_page

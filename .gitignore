@@ -1,0 +1,6 @@
+# Mots de passe et clés : ne jamais publier / never publish
+secrets.yaml
+.esphome/
+__pycache__/
+.pytest_cache/
+*.bin
